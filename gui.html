@@ -333,7 +333,7 @@ $("dlBtn").addEventListener("click", () => {
     const d=JSON.parse(m.data);
     if(d.type==="progress"){ bar.style.width=d.pct+"%"; pct.textContent=d.pct.toFixed(1)+"%"; if(d.line){term.push(d.line); if(term.length>200)term.shift(); consoleWrite(d.line);} }
     else if(d.type==="log"){ log.textContent=d.line; term.push(d.line); if(term.length>200)term.shift(); consoleWrite(d.line); }
-    else if(d.type==="done"){ ended=true; bar.style.width="100%"; pct.textContent="完成 ✓"; el.classList.add("done"); consoleWrite("[完成] "+(name||url)); paintTermHint(el,term,"done"); es.close(); toast("下載完成"); }
+    else if(d.type==="done"){ ended=true; bar.style.width="100%"; pct.textContent=d.incomplete?("完成 ⚠ 缺"+d.incomplete+"段"):"完成 ✓"; el.classList.add("done"); consoleWrite("[完成] "+(name||url)); paintTermHint(el,term,"done"); es.close(); toast("下載完成"); }
     else if(d.type==="error"){ ended=true; pct.textContent="錯誤"; el.classList.add("err"); if(d.line){log.textContent=d.line; term.push(d.line); consoleWrite(d.line);} paintTermHint(el,term,"error"); es.close(); }
   };
   es.onerror=()=>{ es.close(); if(!ended){ ended=true; pct.textContent="連線中斷"; el.classList.add("err"); log.textContent="與伺服器連線中斷（下載已中止）"; } };
@@ -385,7 +385,7 @@ async function pollJobs(){
     paintTermHint(el, j.tail, j.status);
     const pct=el.querySelector(".pct");
     el.classList.remove("done","err");
-    if(j.status==="done"){ pct.textContent="完成 ✓"; el.classList.add("done"); }
+    if(j.status==="done"){ pct.textContent=j.incomplete?("完成 ⚠ 缺"+j.incomplete+"段"):"完成 ✓"; el.classList.add("done"); }
     else if(j.status==="error"){ pct.textContent="錯誤"; el.classList.add("err"); }
     else{ pct.textContent=(j.pct||0).toFixed(1)+"%"; }
   }

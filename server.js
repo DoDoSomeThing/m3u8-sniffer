@@ -373,7 +373,7 @@ const server = http.createServer(async (req, res) => {
     const ev = (obj) => res.write(`data: ${JSON.stringify(obj)}\n\n`);
 
     // cookie：該站有擴充推來的 cookie 檔就用檔，否則借來源瀏覽器
-    const args = ["--newline", "--no-warnings", "--concurrent-fragments", "8", "--no-mtime", "--impersonate", "chrome", ...cookieTokens(url, u.searchParams.get("browser")), ...siteHeaders(url, referer), "--merge-output-format", "mp4", ...subArgs(subLangs)];
+    const args = ["--newline", "--no-warnings", "--concurrent-fragments", "4", "--fragment-retries", "20", "--retry-sleep", "fragment:exp=1:30", "--no-mtime", "--impersonate", "chrome", ...cookieTokens(url, u.searchParams.get("browser")), ...siteHeaders(url, referer), "--merge-output-format", "mp4", ...subArgs(subLangs)];
     if (fmt) args.push("-f", fmt);
     else args.push("-S", "vcodec:h264,res,acodec:aac"); // 沒指定畫質時偏好 H.264+AAC，避開 QuickTime 吃不動的 AV1
     if (referer) args.push("--referer", referer);
@@ -386,13 +386,14 @@ const server = http.createServer(async (req, res) => {
     const runDl = (dlArgs, isRetry) => {
       const p = spawnDl(dlArgs);
       curP = p;
-      let cookieFail = false, http2Fail = false, sslFail = false;
+      let cookieFail = false, http2Fail = false, sslFail = false, fragSkip = 0;
       const onLine = (buf) => {
         for (const line of buf.toString().split(/\r?\n/)) {
           if (!line.trim()) continue;
           if (/could not copy .*cookie|cookies? from .*browser|cookie database/i.test(line)) cookieFail = true;
           if (/Violation in HTTP messaging rule|curl: ?\(92\)|invalid frame/i.test(line)) http2Fail = true;
           if (/curl: ?\(60\)|SSL certificate problem|self.signed certificate|certificate verify/i.test(line)) sslFail = true;
+          if (/Skipping fragment/i.test(line)) fragSkip++; // 分段重試耗盡被跳過 → 成品會缺段
           const m = line.match(/\[download\]\s+([\d.]+)%/);
           if (m) ev({ type: "progress", pct: parseFloat(m[1]), line });
           else ev({ type: "log", line });
@@ -410,9 +411,9 @@ const server = http.createServer(async (req, res) => {
           runDl(retry, true);
           return;
         }
-        if (code === 0) { const moved = moveOut(tmp, outDir); ev({ type: "log", line: "已存到下載夾（搬移 " + moved + " 檔）" }); }
+        if (code === 0) { const moved = moveOut(tmp, outDir); ev({ type: "log", line: "已存到下載夾（搬移 " + moved + " 檔）" }); if (fragSkip) ev({ type: "log", line: "⚠ 有 " + fragSkip + " 個分段下載失敗被跳過,影片可能不完整(跳格/卡住),建議重下" }); }
         rmTemp(tmp);
-        ev({ type: code === 0 ? "done" : "error", code });
+        ev({ type: code === 0 ? "done" : "error", code, incomplete: code === 0 ? fragSkip : 0 });
         res.end();
       });
       p.on("error", (e) => { rmTemp(tmp); ev({ type: "error", line: String(e.message) }); res.end(); });
@@ -436,7 +437,7 @@ const server = http.createServer(async (req, res) => {
     // 借錯瀏覽器會缺登入態 → X/NSFW/CF 站 403）。破 anime1 / CF+cookie 鎖站。（對照表在檔頭 probe 上方）
     const outDir = expandDir(b.dir);
     const tmp = jobTemp(outDir, "e" + Date.now()); // 先下到暫存夾,成功才搬回 outDir
-    const args = ["--newline", "--no-warnings", "--concurrent-fragments", "8", "--no-mtime", "--impersonate", "chrome", ...cookieTokens(b.url, b.browser), ...siteHeaders(b.url, b.referer), "--merge-output-format", "mp4", ...subArgs(b.subLangs)];
+    const args = ["--newline", "--no-warnings", "--concurrent-fragments", "4", "--fragment-retries", "20", "--retry-sleep", "fragment:exp=1:30", "--no-mtime", "--impersonate", "chrome", ...cookieTokens(b.url, b.browser), ...siteHeaders(b.url, b.referer), "--merge-output-format", "mp4", ...subArgs(b.subLangs)];
     if (b.format) args.push("-f", b.format);
     else args.push("-S", "vcodec:h264,res,acodec:aac"); // 沒指定畫質時偏好 H.264+AAC，避開 QuickTime 吃不動的 AV1
     if (b.referer) args.push("--referer", b.referer);
@@ -464,7 +465,7 @@ const server = http.createServer(async (req, res) => {
         PROCS[job.id] = p;
         let lastErr = "";
         let skipped = false;
-        let cookieFail = false, http2Fail = false, sslFail = false;
+        let cookieFail = false, http2Fail = false, sslFail = false, fragSkip = 0;
         const onLine = (buf) => {
           for (const line of buf.toString().split(/\r?\n/)) {
             if (!line.trim()) continue;
@@ -474,6 +475,7 @@ const server = http.createServer(async (req, res) => {
             if (/could not copy .*cookie|cookies? from .*browser|cookie database/i.test(line)) cookieFail = true;
           if (/Violation in HTTP messaging rule|curl: ?\(92\)|invalid frame/i.test(line)) http2Fail = true;
           if (/curl: ?\(60\)|SSL certificate problem|self.signed certificate|certificate verify/i.test(line)) sslFail = true;
+          if (/Skipping fragment/i.test(line)) fragSkip++; // 分段重試耗盡被跳過 → 成品會缺段
             const m = line.match(/\[download\]\s+([\d.]+)%/);
             if (m) { job.pct = parseFloat(m[1]); job.log = line; }
             else { job.log = line; if (/error|ERROR/.test(line)) lastErr = line; }
@@ -490,7 +492,7 @@ const server = http.createServer(async (req, res) => {
         p.on("close", (code) => {
           delete PROCS[job.id];
           if (job.status === "cancelled") { rmTemp(tmp); return; } // 使用者取消 → 連暫存碎檔一起清
-          if (code === 0) { const moved = moveOut(tmp, outDir); rmTemp(tmp); job.status = "done"; job.pct = 100; job.log = "完成（已存到下載夾）"; return; }
+          if (code === 0) { const moved = moveOut(tmp, outDir); rmTemp(tmp); job.status = "done"; job.pct = 100; job.incomplete = fragSkip; job.log = fragSkip ? "⚠ 完成但有 " + fragSkip + " 個分段失敗被跳過,影片可能不完整,建議重下" : "完成（已存到下載夾）"; if (fragSkip) (job.tail || (job.tail = [])).push(job.log); return; }
           if (!isRetry && (cookieFail || http2Fail || sslFail)) {
             let retry = dlArgs;
             if (cookieFail) retry = retry.filter((a, i) => a !== "--cookies-from-browser" && retry[i - 1] !== "--cookies-from-browser");
