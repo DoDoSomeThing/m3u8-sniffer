@@ -185,18 +185,36 @@ function rmTemp(d) {
   } catch {}
 }
 // 下載成功後把暫存夾的成品搬到真正下載夾:同碟秒搬(rename);跨碟(EXDEV)改 copy+刪。回傳搬了幾個檔。
+// 下載夾已有同名檔 → 加 (2)(3)… 絕不覆蓋；影片與字幕用同一個編號，播放器才認得是一組。
+// 搬失敗會丟例外（呼叫端走 rescueTemp），不可吞掉：吞掉後暫存夾一刪，剛下好的影片就沒了。
 function moveOut(tmp, outDir) {
-  let n = 0;
-  try {
-    fs.mkdirSync(outDir, { recursive: true });
-    for (const name of fs.readdirSync(tmp)) {
-      const src = path.join(tmp, name), dst = path.join(outDir, name);
-      try { fs.renameSync(src, dst); }
-      catch (e) { if (e.code === "EXDEV") { fs.copyFileSync(src, dst); fs.unlinkSync(src); } else throw e; }
-      n++;
+  fs.mkdirSync(outDir, { recursive: true });
+  const names = fs.readdirSync(tmp);
+  const size = (f) => fs.statSync(path.join(tmp, f)).size;
+  const main = names.slice().sort((x, y) => size(y) - size(x))[0] || ""; // 最大的就是影片
+  const stem = path.parse(main).name;
+  const rename = (f, n) => {
+    if (n === 1) return f;
+    const base = f.startsWith(stem) ? stem : path.parse(f).name; // 片名.zh-TW.srt → 片名 (2).zh-TW.srt
+    return base + " (" + n + ")" + f.slice(base.length);
+  };
+  let n = 1;
+  while (names.some((f) => fs.existsSync(path.join(outDir, rename(f, n))))) n++;
+  for (const f of names) {
+    const src = path.join(tmp, f), dst = path.join(outDir, rename(f, n));
+    try { fs.renameSync(src, dst); }
+    catch (e) {
+      if (e.code !== "EXDEV") throw e;
+      fs.copyFileSync(src, dst, fs.constants.COPYFILE_EXCL);
+      fs.unlinkSync(src);
     }
-  } catch (e) { console.error("[moveOut]", e.message); }
-  return n;
+  }
+  return { count: names.length, name: main && rename(main, n), renamed: n > 1 };
+}
+// 搬檔失敗：把暫存子夾移出 .videodl_tmp（那裡下次啟動會被清空），保住已下載的檔。回傳檔案所在位置。
+function rescueTemp(tmp, outDir) {
+  const keep = path.join(outDir, "搬移失敗_" + path.basename(tmp));
+  try { fs.renameSync(tmp, keep); return keep; } catch { return tmp; }
 }
 function cookieFileFor(url) {
   let host = "";
@@ -411,7 +429,17 @@ const server = http.createServer(async (req, res) => {
           runDl(retry, true);
           return;
         }
-        if (code === 0) { const moved = moveOut(tmp, outDir); ev({ type: "log", line: "已存到下載夾（搬移 " + moved + " 檔）" }); if (fragSkip) ev({ type: "log", line: "⚠ 有 " + fragSkip + " 個分段下載失敗被跳過,影片可能不完整(跳格/卡住),建議重下" }); }
+        if (code === 0) {
+          try {
+            const mv = moveOut(tmp, outDir);
+            ev({ type: "log", line: mv.renamed ? "下載夾已有同名檔，另存為：" + mv.name : "已存到下載夾（搬移 " + mv.count + " 檔）" });
+          } catch (e) {
+            ev({ type: "error", line: "存檔失敗（" + e.message + "），影片保留在：" + rescueTemp(tmp, outDir) });
+            res.end();
+            return;
+          }
+          if (fragSkip) ev({ type: "log", line: "⚠ 有 " + fragSkip + " 個分段下載失敗被跳過,影片可能不完整(跳格/卡住),建議重下" });
+        }
         rmTemp(tmp);
         ev({ type: code === 0 ? "done" : "error", code, incomplete: code === 0 ? fragSkip : 0 });
         res.end();
@@ -492,7 +520,16 @@ const server = http.createServer(async (req, res) => {
         p.on("close", (code) => {
           delete PROCS[job.id];
           if (job.status === "cancelled") { rmTemp(tmp); return; } // 使用者取消 → 連暫存碎檔一起清
-          if (code === 0) { const moved = moveOut(tmp, outDir); rmTemp(tmp); job.status = "done"; job.pct = 100; job.incomplete = fragSkip; job.log = fragSkip ? "⚠ 完成但有 " + fragSkip + " 個分段失敗被跳過,影片可能不完整,建議重下" : "完成（已存到下載夾）"; if (fragSkip) (job.tail || (job.tail = [])).push(job.log); return; }
+          if (code === 0) {
+            let mv;
+            try { mv = moveOut(tmp, outDir); }
+            catch (e) {
+              job.status = "error";
+              job.log = "存檔失敗（" + e.message + "），影片保留在：" + rescueTemp(tmp, outDir);
+              (job.tail || (job.tail = [])).push(job.log);
+              return;
+            }
+            rmTemp(tmp); if (mv.name) job.name = mv.name; job.status = "done"; job.pct = 100; job.incomplete = fragSkip; job.log = fragSkip ? "⚠ 完成但有 " + fragSkip + " 個分段失敗被跳過,影片可能不完整,建議重下" : mv.renamed ? "完成（下載夾已有同名檔，另存為「" + mv.name + "」）" : "完成（已存到下載夾）"; if (fragSkip) (job.tail || (job.tail = [])).push(job.log); return; }
           if (!isRetry && (cookieFail || http2Fail || sslFail)) {
             let retry = dlArgs;
             if (cookieFail) retry = retry.filter((a, i) => a !== "--cookies-from-browser" && retry[i - 1] !== "--cookies-from-browser");
