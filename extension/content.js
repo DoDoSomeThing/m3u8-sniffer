@@ -46,6 +46,8 @@ if (window.top === window) {
   .btn { border: none; border-radius: 6px; padding: 4px 9px; font-size: 12px; cursor: pointer; color: #fff; background: rgba(255,255,255,.14); }
   .btn:hover { background: rgba(255,255,255,.26); }
   .btn.dl { background: linear-gradient(135deg,#6366f1,#8b5cf6); }
+  .cardDl { position: fixed; border: none; border-radius: 8px; padding: 6px 12px; font: 600 13px sans-serif; color: #fff; background: #6d4df2; cursor: pointer; }
+  .cardDl[hidden] { display: none; }
   .pageCta { display: flex; flex-direction: column; gap: 6px; padding: 10px; margin-bottom: 8px;
     border-radius: 10px; background: rgba(139,92,246,.14); border: 1px solid rgba(139,92,246,.35); }
   .pageCta .go { border: none; border-radius: 8px; padding: 9px 12px; font-size: 13px; font-weight: 700; cursor: pointer;
@@ -225,41 +227,107 @@ if (window.top === window) {
       try {
         const u = new URL(href);
         if (/(^|\.)douyin\.com$/i.test(u.hostname)) {
-          // 先看網址；抖音精選 feed 的當前影片 id 常不在網址 → 退而掃 DOM 找當前播放那支
-          let id = u.searchParams.get("modal_id") || (u.pathname.match(/\/video\/(\d+)/) || [])[1];
-          if (!id) id = activeDouyinId();
+          // 單支頁看網址；feed/彈窗先看畫面上那支（往下滑時 modal_id 可能沒跟著換），再看 modal_id
+          const id = (u.pathname.match(/\/video\/(\d+)/) || [])[1] || activeDouyinId() || u.searchParams.get("modal_id");
           return id ? `https://www.douyin.com/video/${id}` : ""; // 抖音一定要有影片 id，沒有回空 → 上層擋下
+        }
+        // TikTok：推薦頁/追蹤中/搜尋的網址沒有影片 id → 從 DOM 找畫面上那支（vm./vt. 短網址與單支頁照原樣）
+        if (/^(www\.|m\.)?tiktok\.com$/i.test(u.hostname) && !/\/(video|photo)\/\d+|^\/t\//.test(u.pathname)) {
+          const id = activeTiktokId();
+          return id ? `https://www.tiktok.com/@_/video/${id}` : ""; // 帳號不影響解析，yt-dlp 只看 id
         }
       } catch {}
       return href;
     }
 
-    // 抖音精選/feed：網址列沒有 modal_id 時，從 DOM 撈「當前正在播放」那支的影片 id。
-    // 找在畫面中央、正在播的 <video>，往上找最近含 /video/<id> 的連結（分享/作者連結多半帶）。
+    // 抖音 feed/彈窗：正在看的那支，外層標 data-e2e="feed-active-video" + data-e2e-vid。
+    // 精選卡片牆沒有「正在看」的影片 → 回空（不亂猜），改用卡片上的「⬇ 下載」鈕。
     function activeDouyinId() {
-      const vids = [...document.querySelectorAll("video")];
-      // 優先：正在播（未暫停）且面積最大的那支
-      const playing = vids.filter((v) => !v.paused && v.readyState > 0)
-        .sort((a, b) => (b.clientWidth * b.clientHeight) - (a.clientWidth * a.clientHeight))[0] || vids[0];
-      let el = playing;
-      for (let hop = 0; el && hop < 12; hop++, el = el.parentElement) {
-        const a = el.querySelector?.('a[href*="/video/"]');
-        const m = a && a.getAttribute("href").match(/\/video\/(\d+)/);
-        if (m) return m[1];
-      }
-      // 再退：整頁任一 /video/<id> 連結（可能抓錯，但比 Unsupported 好，且有守門提示）
-      const any = document.querySelector('a[href*="/video/"]');
-      return (any && (any.getAttribute("href").match(/\/video\/(\d+)/) || [])[1]) || "";
+      return document.querySelector('[data-e2e="feed-active-video"][data-e2e-vid]')?.dataset.e2eVid || "";
     }
+
+    // TikTok feed：挑畫面上露出面積最大的 <video>（不看是否播放中，暫停時也要抓對），
+    // 往上找播放器外層 id="xgwrapper-<n>-<影片id>"，或該卡片內的 /video/<id> 連結。
+    // 找不到就回空，不猜別支（抓錯影片比提示更糟）。
+    function activeTiktokId() {
+      const shown = (v) => {
+        const r = v.getBoundingClientRect();
+        return Math.max(0, Math.min(r.right, innerWidth) - Math.max(r.left, 0))
+             * Math.max(0, Math.min(r.bottom, innerHeight) - Math.max(r.top, 0));
+      };
+      const top = [...document.querySelectorAll("video")].map((v) => [shown(v), v])
+        .filter(([a]) => a > 0).sort((a, b) => b[0] - a[0])[0];
+      for (let el = top && top[1], hop = 0; el && el !== document.body && hop < 12; hop++, el = el.parentElement) {
+        const m = (el.id || "").match(/^xgwrapper-\d+-(\d+)$/);
+        if (m) return m[1];
+        const ids = new Set([...el.querySelectorAll('a[href*="/video/"]')]
+          .map((a) => (a.getAttribute("href").match(/\/video\/(\d+)/) || [])[1]).filter(Boolean));
+        if (ids.size === 1) return [...ids][0];
+        if (ids.size > 1) return ""; // 已經爬到含多支影片的容器，分不出是哪支
+      }
+      return "";
+    }
+
+    // 抖音：向 douyin.js 要畫面上那支的影片直連（yt-dlp 抖音解析常壞，不靠它）。要不到回 null。
+    function douyinDirect(id) {
+      let got = null;
+      const on = (e) => { try { got = JSON.parse(e.detail); } catch {} };
+      document.addEventListener("vdl-douyin-answer", on);
+      document.dispatchEvent(new CustomEvent("vdl-douyin-ask", { detail: id })); // 同步，回來時 got 已填好
+      document.removeEventListener("vdl-douyin-answer", on);
+      if (!got || !/^https:\/\//.test(got.url || "")) return null;
+      return { url: got.url, referer: "https://www.douyin.com/", name: (got.title || "抖音") + "_" + id };
+    }
+
+    // 「本頁」實際要送下載的東西：{ url, referer, name }；認不出是哪支回 null。
+    // feed 頁的分頁標題是站名，每支都同名會互相蓋檔 → 檔名一律帶影片 id。
+    function pageTarget() {
+      const url = canonicalPageUrl(location.href);
+      if (!url) return null;
+      const dy = url.match(/douyin\.com\/video\/(\d+)/);
+      if (dy) return douyinDirect(dy[1]) || { url, referer: "", name: "抖音_" + dy[1] };
+      const tt = url.match(/tiktok\.com\/@_\/video\/(\d+)/);
+      return { url, referer: "", name: tt ? "TikTok_" + tt[1] : "" };
+    }
+
+    // 抖音精選卡片牆：滑到卡片上就在左上角浮出「⬇ 下載」，指哪支下哪支
+    if (/(^|\.)douyin\.com$/i.test(location.hostname)) {
+      const btn = document.createElement("button");
+      btn.className = "cardDl"; btn.textContent = "⬇ 下載"; btn.hidden = true;
+      shadow.append(btn);
+      let card = null;
+      const hide = () => { btn.hidden = true; card = null; };
+      document.addEventListener("mouseover", (e) => {
+        if (e.target === host) return; // 滑到鈕本身，別收起
+        const c = e.target.closest?.("[data-aweme-id]");
+        if (!c || !/^\d+$/.test(c.dataset.awemeId)) return hide();
+        card = c;
+        const r = c.getBoundingClientRect();
+        btn.style.left = Math.max(0, r.left) + 8 + "px"; btn.style.top = Math.max(0, r.top) + 8 + "px";
+        btn.hidden = false;
+      }, true);
+      addEventListener("scroll", hide, true); // 卡片捲走，鈕不能留在原地指到別支
+      btn.onclick = () => {
+        if (!card) return;
+        const id = card.dataset.awemeId;
+        startDownload(douyinDirect(id) || { url: `https://www.douyin.com/video/${id}`, referer: "", name: "抖音_" + id });
+      };
+    }
+
+    // 工具列 popup 看不到頁面 DOM → 向這裡問「本頁」該下哪個網址
+    chrome.runtime.onMessage.addListener((m, _s, reply) => {
+      if (m?.type !== "pageTarget") return;
+      reply(pageTarget() || { url: "" });
+    });
 
     // 「本頁」：整頁網址交給 yt-dlp 直解（X/YouTube/抖音等 1800+ 支援站最穩，不用跟切片捉迷藏）
     function downloadPage() {
-      const target = canonicalPageUrl(location.href);
-      if (!target) { // 抖音精選頁沒鎖定影片
-        toast("抖音精選頁沒指定影片：先點進要下的那支（網址會變含 modal_id 或 /video/）再按本頁下載", "#fca5a5");
+      const target = pageTarget();
+      if (!target) { // 抖音/TikTok feed 沒鎖定影片
+        toast("這頁認不出是哪支影片：抖音精選請把滑鼠移到影片上按「⬇ 下載」，其他頁先點進那支", "#fca5a5");
         return;
       }
-      startDownload({ url: target, referer: "" });
+      startDownload(target);
     }
     $(".pg").onclick = downloadPage;
 

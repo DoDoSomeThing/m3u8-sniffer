@@ -164,9 +164,13 @@ async function enqueue(url, referer) {
 async function downloadPage() {
   const tab = await currentTab();
   if (!tab?.url) { toast("讀不到本頁網址", "#fca5a5"); return; }
-  const pageUrl = canonicalPageUrl(tab.url);
+  // feed 頁（抖音精選/TikTok 推薦）影片 id 只在頁面 DOM → 問 content.js；問不到（分頁沒重整）才用網址推
+  let page = null;
+  try { page = await chrome.tabs.sendMessage(tab.id, { type: "pageTarget" }, { frameId: 0 }); } catch {}
+  if (page && !page.url) { toast("認不出是哪支影片，先點進那支再按", "#fca5a5"); return; }
+  const pageUrl = page?.url || canonicalPageUrl(tab.url);
   await pushCookiesIfGated(pageUrl); // 先把該站 cookie 推給 server
-  openScheme(pageUrl, "", cleanTitle(tab.title));
+  openScheme(pageUrl, page?.referer || "", page?.name || cleanTitle(tab.title));
   try { chrome.runtime.sendMessage({ type: "watchLaunch" }); } catch {}
   toast("開啟影片下載器…", "#f0c14b");
 }
